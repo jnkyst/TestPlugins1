@@ -1,25 +1,28 @@
 package com.example
 
 import android.content.Context
+import android.content.ContextWrapper
 import androidx.appcompat.app.AppCompatActivity
 import com.lagradost.cloudstream3.plugins.CloudstreamPlugin
 import com.lagradost.cloudstream3.plugins.Plugin
 
 @CloudstreamPlugin
-class ExamplePlugin: Plugin() {
-    private var activity: AppCompatActivity? = null
-
+class ExamplePlugin : Plugin() {
     override fun load(context: Context) {
-        activity = context as? AppCompatActivity
-
-        // All providers should be added in this manner
+        BlankFragment.currentResources = resources
         registerMainAPI(ExampleProvider())
 
-        openSettings = {
-            val frag = BlankFragment(this)
-            activity?.let {
-                frag.show(it.supportFragmentManager, "Frag")
+        openSettings = { settingsContext ->
+            val activity = activity(settingsContext)
+            if (activity != null && !activity.isFinishing && !activity.supportFragmentManager.isStateSaved) {
+                BlankFragment().show(activity.supportFragmentManager, "Frag")
             }
         }
+    }
+
+    private tailrec fun activity(context: Context?): AppCompatActivity? = when (context) {
+        is AppCompatActivity -> context
+        is ContextWrapper -> activity(context.baseContext)
+        else -> null
     }
 }

@@ -1,22 +1,30 @@
-**⚠️ This is currently under development, dont use it yet if you're not comfortable with constantly merging new changes**
+# MovieLinkBD CloudStream plugin
 
-# `Cloudstream3 Plugin Repo Template`
+This repository contains a [CloudStream](https://github.com/recloudstream) extension for MovieLinkBD. It provides a paginated homepage and search, movie and series details, episode listings, FSL-first playback and download links, and HLS/MP4 fallback streams with subtitles when available.
 
-Template for a [Cloudstream3](https://github.com/recloudstream) plugin repo
+The configured URL is `https://movielinkbd.com/`. That address is a guide; the plugin discovers the current catalog domain from its links and falls back to `https://movielinkbd.cx/`.
 
-**⚠️ Make sure you check "Include all branches" when using this template**
+FSL links are resolved from the selected movie or episode in this order: **1080P → 2160P → 720P**. Missing qualities are skipped; the existing player streams remain available as fallback. CloudStream sorts links by numeric quality, so 2160P and 720P are explicitly labeled in their names and share its unspecified-quality sort value to preserve the requested order. The 1080P link retains CloudStream’s normal 1080p quality.
 
- 
-## Getting started with writing your first plugin
+## Build and test
 
-This template includes 1 example plugin.
+Requirements: JDK 17, Android SDK platform 35, Android build-tools 34.0.0, and an internet connection for the first Gradle build. The Gradle wrapper is included.
 
-1. Open the root build.gradle.kts, read the comments and replace all the placeholders
-2. Familiarize yourself with the project structure. Most files are commented
-3. Build or deploy your first plugin using:
-   - Windows: `.\gradlew.bat ExampleProvider:make` or `.\gradlew.bat ExampleProvider:deployWithAdb`
-   - Linux & Mac: `./gradlew ExampleProvider:make` or `./gradlew ExampleProvider:deployWithAdb`
+Linux/macOS:
 
+```sh
+./gradlew test make makePluginsJson
+```
+
+Windows:
+
+```powershell
+.\gradlew.bat test make makePluginsJson
+```
+
+The plugin package is written to `ExampleProvider/build/ExampleProvider.cs3`; the repository index is written to `build/plugins.json`. To deploy directly to a connected Android device, run `./gradlew ExampleProvider:deployWithAdb` (or `.\gradlew.bat ExampleProvider:deployWithAdb` on Windows).
+
+The GitHub Actions workflow runs tests and packaging and publishes the generated files to the `builds` branch. It can also be started manually from the Actions tab.
 
 ## Granting All Files Access on Newer Android Devices
 
