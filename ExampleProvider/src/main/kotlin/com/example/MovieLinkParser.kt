@@ -17,9 +17,11 @@ internal object MovieLinkParser {
     private val pagePattern = Regex("(?:/page/|[?&]page=)(\\d+)", RegexOption.IGNORE_CASE)
     private val qualityPattern = Regex("(?<!\\d)(2160|1440|1080|720|480|360|240|144)\\s*p\\b", RegexOption.IGNORE_CASE)
     private val fourKPattern = Regex("\\b4\\s*k\\b", RegexOption.IGNORE_CASE)
+    private val bestQualityPattern = Regex("\\b(?:best|highest|maximum|original)\\s*quality\\b", RegexOption.IGNORE_CASE)
     private val fslTextPattern = Regex("\\bFSL\\b", RegexOption.IGNORE_CASE)
     private val mediaExtension = Regex("\\.(?:mkv|mp4|webm|m4v|m3u8|mpd)(?:$|[?#])", RegexOption.IGNORE_CASE)
     val fslQualityOrder = listOf(1080, 2160, 720)
+    const val bestQuality = 0
 
     data class Card(
         val title: String,
@@ -160,7 +162,18 @@ internal object MovieLinkParser {
                 val end = card.attr("data-range-end").toIntOrNull() ?: start
                 if (start == null || end == null || start < 1 || end < start || end - start > 1000) emptyList() else (start..end).toList()
             }
-        return (headings + cards).filter { it > 0 }.distinct().sorted()
+        val playerButtons = document.select("#mlbdHdEps .mlbd-hdep[data-num]").mapNotNull { button ->
+            button.attr("data-num").toIntOrNull()?.takeIf { it > 0 }
+        }
+        return (headings + cards + playerButtons).filter { it > 0 }.distinct().sorted()
+    }
+
+    fun hasCombined(document: Document, player: Player?): Boolean {
+        if (htmlEpisodes(document).isNotEmpty() || player?.episodes.orEmpty().any { it.number > 0 }) return false
+        val combinedPlayer = player?.episodes.orEmpty().any { episode ->
+            episode.number == 0 && (!episode.master.isNullOrBlank() || !episode.mp4.isNullOrBlank())
+        } || !player?.master.isNullOrBlank() || !player?.mp4.isNullOrBlank()
+        return combinedPlayer || downloadsFor(document, null).isNotEmpty() || document.selectFirst("#mlbdHdEps .mlbd-hdfull") != null
     }
 
     fun quality(text: String?): Int? {
@@ -169,9 +182,13 @@ internal object MovieLinkParser {
         return if (fourKPattern.containsMatchIn(value)) 2160 else null
     }
 
+    private fun downloadQuality(anchor: Element): Int? {
+        val labels = listOf(anchor.text(), anchor.attr("title"), anchor.attr("aria-label"), anchor.attr("data-quality"))
+        return labels.firstNotNullOfOrNull(::quality) ?: bestQuality.takeIf { labels.any(bestQualityPattern::containsMatchIn) }
+    }
+
     fun downloads(document: Document): List<Download> = document.select("a[data-dl], a[data-mlbd-dlk], a[href*='/file/']").mapNotNull { anchor ->
-        val label = listOf(anchor.text(), anchor.attr("title"), anchor.attr("aria-label"), anchor.attr("data-quality"))
-            .firstNotNullOfOrNull(::quality) ?: return@mapNotNull null
+        val label = downloadQuality(anchor) ?: return@mapNotNull null
         val url = downloadUrl(document, anchor) ?: return@mapNotNull null
         val card = anchor.parents().firstOrNull { it.hasClass("ep-card") }
         val heading = card?.selectFirst(".mlbd-episode-title, h5")?.text().orEmpty()
@@ -185,18 +202,38 @@ internal object MovieLinkParser {
         Download(start, end, label, url)
     }.distinctBy { Triple(it.episode, it.quality, it.url) }
 
+    fun fslPriority(quality: Int?): Int = fslQualityOrder.indexOfFirst { it == quality }.takeIf { it >= 0 } ?: fslQualityOrder.size
+
     fun downloadsFor(document: Document, episode: Int?): List<Download> = downloads(document).filter { download ->
         if (episode == null) download.episode == null
         else download.episode?.let { episode >= it && episode <= (download.endEpisode ?: it) } == true
-    }.filter { it.quality in fslQualityOrder }.sortedBy { fslQualityOrder.indexOf(it.quality) }
+    }.filter { it.quality in fslQualityOrder || it.quality == bestQuality }.sortedBy { fslPriority(it.quality) }
 
     // CloudStream sorts download links by descending numeric quality and shows no suffix for Unknown (400).
     // Use the real 1080p quality and explicit names for 2160p/720p to keep 1080 > 2160 > 720 in its UI.
     fun fslUiQuality(quality: Int?): Int = if (quality == 1080) 1080 else 400
 
-    fun fslName(quality: Int?): String = if (quality == null || quality == 1080) "FSL" else "FSL ${quality}P"
+    fun fslName(quality: Int?, best: Boolean = false): String = when {
+        best && quality != null && quality != 1080 && quality != bestQuality -> "FSL Best Quality ${quality}P"
+        best -> "FSL Best Quality"
+        quality == null || quality == 1080 -> "FSL"
+        else -> "FSL ${quality}P"
+    }
 
-    fun fslTargets(document: Document): List<FslTarget> = document.select("a[href], a[data-dl]").mapNotNull { anchor ->
+    fun fslPageQuality(document: Document): Int? = quality(document.title()) ?: quality(document.selectFirst("h1")?.text())
+        ?: document.select("a[data-host=fsl], a.fsl-download").firstNotNullOfOrNull { anchor ->
+            listOf(anchor.attr("data-quality"), anchor.attr("title"), anchor.text()).firstNotNullOfOrNull(::quality)
+        }
+
+    fun isFslMedia(url: String): Boolean {
+        val uri = runCatching { URI(url) }.getOrNull() ?: return false
+        val host = uri.host?.lowercase().orEmpty()
+        val path = uri.path.orEmpty()
+        return host.contains("fsl") && !path.startsWith("/file/", true) &&
+            (path.startsWith("/d/", true) || path.startsWith("/download/", true) || path.startsWith("/p/", true) || mediaExtension.containsMatchIn(url))
+    }
+
+    fun fslTargets(document: Document): List<FslTarget> = document.select("a[href], a[data-dl], a[data-mlbd-dlk]").mapNotNull { anchor ->
         val host = anchor.attr("data-host").trim().lowercase()
         val button = anchor.attr("data-btn")
         val text = anchor.text()
@@ -210,9 +247,9 @@ internal object MovieLinkParser {
         val host = uri.host?.lowercase().orEmpty()
         val path = uri.path.orEmpty()
         val pageHost = runCatching { URI(document.baseUri()).host?.lowercase() }.getOrNull()
-        if (host.contains("fsl") && (path.startsWith("/d/", true) || path.startsWith("/download/", true))) return true
-        if (mediaExtension.containsMatchIn(url) && (host.contains("fsl") || host != pageHost)) return true
         if (path.startsWith("/file/", true) && (host == pageHost || host.endsWith(".movielinkbd.cx") || host.endsWith(".movielinkbd.tv"))) return false
+        if (isFslMedia(url)) return true
+        if (mediaExtension.containsMatchIn(url) && host != pageHost) return true
         return anchor.hasClass("fsl-download") && host.isNotBlank() && host != pageHost
     }
 
@@ -220,7 +257,8 @@ internal object MovieLinkParser {
         val encoded = anchor.attr("data-dl").trim()
         val decrypted = if (encoded.isNotEmpty()) decryptDownload(encoded, anchor.attr("data-ds"), anchor.attr("data-dr")) else null
         val href = anchor.attr("href").trim()
-        val raw = decrypted ?: href.takeIf { it.isNotEmpty() && it != "#" }
+        val raw = decrypted?.takeIf { it.startsWith("/") || it.startsWith("https://", true) || it.startsWith("http://", true) }
+            ?: href.takeIf { it.isNotEmpty() && it != "#" }
         return absolute(document.baseUri(), raw)
     }
 

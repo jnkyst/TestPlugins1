@@ -4,7 +4,7 @@ This repository contains a [CloudStream](https://github.com/recloudstream) exten
 
 The configured URL is `https://movielinkbd.com/`. That address is a guide; the plugin discovers the current catalog domain from its links and falls back to `https://movielinkbd.cx/`.
 
-FSL links are resolved from the selected movie or episode in this order: **1080P → 2160P → 720P**. Missing qualities are skipped; the existing player streams remain available as fallback. CloudStream sorts links by numeric quality, so 2160P and 720P are explicitly labeled in their names and share its unspecified-quality sort value to preserve the requested order. The 1080P link retains CloudStream’s normal 1080p quality.
+FSL links are resolved from the selected movie or episode in this order: **1080P → 2160P → 720P**. Missing qualities are skipped; the existing player streams remain available as fallback. Series that publish only a combined video are shown as **All Episodes (Combined)**; individual episodes are not invented when the site does not provide them. Links labeled **Best Quality** are also checked, and their resolution is shown only when the site identifies it. CloudStream sorts links by numeric quality, so 2160P and 720P are explicitly labeled in their names and share its unspecified-quality sort value to preserve the requested order. The 1080P link retains CloudStream’s normal 1080p quality.
 
 ## Build and test
 

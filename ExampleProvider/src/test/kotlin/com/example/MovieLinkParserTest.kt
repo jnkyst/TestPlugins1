@@ -168,4 +168,64 @@ class MovieLinkParserTest {
         assertEquals(listOf(1080), MovieLinkParser.downloadsFor(document, 3).map { it.quality })
         assertTrue(MovieLinkParser.downloadsFor(document, 5).isEmpty())
     }
+
+    @Test
+    fun recognizesCombinedSeriesAndDoesNotInventIndividualEpisodes() {
+        val document = Jsoup.parse(
+            """
+            <div id="mlbdHdEps"><button class="mlbd-hdep mlbd-hdfull" data-i="0">All Episodes</button></div>
+            <section id="mlbdEpisodeDownloads" hidden><div id="mlbdEpisodeDownloadGrid"></div></section>
+            <h3>COMPLETE SERIES</h3>
+            <a href="/file/720">Download [720p • 2.2 GB]</a>
+            <a href="/file/1080">Download [1080p • 4.1 GB]</a>
+            <a href="/file/best">Download [Best Quality 🔥 • 10.6 GB]</a>
+            """.trimIndent(),
+            "https://active.movielinkbd.cx/series/rebel-girl-2026",
+        )
+        val player = MovieLinkParser.player("""<script>window.__PD2 = {"startEp":0,"episodes":[{"number":0,"label":"Series","mp4":"https://fsl-cdn.example/p/token"}]};</script>""")
+        assertTrue(MovieLinkParser.htmlEpisodes(document).isEmpty())
+        assertTrue(MovieLinkParser.hasCombined(document, player))
+        assertEquals(listOf(1080, 720, MovieLinkParser.bestQuality), MovieLinkParser.downloadsFor(document, null).map { it.quality })
+        assertTrue(MovieLinkParser.downloadsFor(document, 1).isEmpty())
+    }
+
+    @Test
+    fun doesNotExposeCombinedAsAnIndividualEpisodeWhenIndividualEpisodesExist() {
+        val document = Jsoup.parse(
+            """
+            <div id="mlbdHdEps"><button class="mlbd-hdep mlbd-hdfull" data-i="0">All Episodes</button><button class="mlbd-hdep" data-num="2">Episode 2</button></div>
+            <a href="/file/combined">Download [1080p]</a>
+            """.trimIndent(),
+            "https://active.movielinkbd.cx/series/example",
+        )
+        val player = MovieLinkParser.player("""<script>window.__PD2 = {"episodes":[{"number":2,"master":"https://cdn.example/2.m3u8"}]};</script>""")
+        assertEquals(listOf(2), MovieLinkParser.htmlEpisodes(document))
+        assertFalse(MovieLinkParser.hasCombined(document, player))
+        assertFalse(MovieLinkParser.hasCombined(Jsoup.parse("<a href='/file/combined'>Download [1080p]</a>", "https://active.movielinkbd.cx/series/example"), player))
+    }
+
+    @Test
+    fun resolvesBestQualityFromTheFilePageWithoutGuessing2160() {
+        val filePage = Jsoup.parse(
+            """<title>MovieLinkBD.com - Rebel.Girl.S01.HUNGAMA.1080p.Hindi.AAC.WEB-DL.h264.mkv</title><h1>Ready to Download</h1>""",
+            "https://active.movielinkbd.cx/file/best",
+        )
+        assertEquals(1080, MovieLinkParser.fslPageQuality(filePage))
+        assertNull(MovieLinkParser.fslPageQuality(Jsoup.parse("<title>Best Quality</title><h1>Ready to Download</h1>")))
+        assertEquals("FSL Best Quality", MovieLinkParser.fslName(null, true))
+        assertEquals("FSL Best Quality", MovieLinkParser.fslName(1080, true))
+        assertEquals("FSL Best Quality 2160P", MovieLinkParser.fslName(2160, true))
+        assertEquals(listOf(1080, 2160, 720, null), listOf(null, 720, 2160, 1080).sortedBy(MovieLinkParser::fslPriority))
+    }
+
+    @Test
+    fun recognizesFslPlayerUrlsAndDoesNotConfuseIntermediateFileLinks() {
+        val player = "https://fsl-cdn.movielinkbdcdn1.workers.dev/p/token"
+        assertTrue(MovieLinkParser.isFslMedia(player))
+        assertTrue(MovieLinkParser.isFslMedia("https://fsl-cdn.example/download/token"))
+        assertFalse(MovieLinkParser.isFslMedia("https://active.movielinkbd.cx/file/token"))
+        assertFalse(MovieLinkParser.isFslMedia("https://telegram.example/file/token.mp4"))
+        val document = Jsoup.parse("<a data-host='fsl' href='$player'>FSL Player</a>", "https://active.movielinkbd.cx/file/initial")
+        assertEquals(listOf(MovieLinkParser.FslTarget(player, true)), MovieLinkParser.fslTargets(document))
+    }
 }

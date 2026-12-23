@@ -182,7 +182,14 @@ class ExampleProvider : MainAPI() {
                 this.episode = number
             }, fix = false)
         }
-        val episodes = (playerEpisodes + downloadEpisodes).distinctBy { it.season to it.episode }
+        val combined = if (playerEpisodes.isEmpty() && downloadEpisodes.isEmpty() && MovieLinkParser.hasCombined(document, player)) {
+            listOf(newEpisode("$data#combined=1", initializer = {
+                this.name = "All Episodes (Combined)"
+                this.season = season
+                this.episode = 1
+            }, fix = false))
+        } else emptyList()
+        val episodes = (playerEpisodes + downloadEpisodes + combined).distinctBy { it.season to it.episode }
             .sortedWith(compareBy<Episode> { it.season ?: 0 }.thenBy { it.episode ?: 0 })
 
         return newTvSeriesLoadResponse(displayTitle, canonical, type, episodes) {
@@ -197,27 +204,31 @@ class ExampleProvider : MainAPI() {
         return MovieLinkParser.player(response.text)
     }
 
-    private suspend fun resolveFsl(initial: String, referer: String, initialDocument: Document? = null): String? {
-        val pending = java.util.ArrayDeque<Triple<String, String, Int>>()
+    private data class FslPage(val url: String, val referer: String, val depth: Int, val quality: Int? = null)
+    private data class FslLink(val url: String, val quality: Int?, val best: Boolean = false)
+
+    private suspend fun resolveFsl(initial: String, referer: String, initialDocument: Document? = null): FslLink? {
+        val pending = java.util.ArrayDeque<FslPage>()
         val visited = mutableSetOf<String>()
-        pending.add(Triple(initial, referer, 0))
+        pending.add(FslPage(initial, referer, 0))
         while (pending.isNotEmpty()) {
-            val (url, pageReferer, depth) = pending.removeFirst()
-            if (depth > 3 || !visited.add(url)) continue
-            val document = if (depth == 0 && initialDocument != null) initialDocument
-                else runCatching { fetchDocument(url, pageReferer) }.getOrNull() ?: continue
+            val page = pending.removeFirst()
+            if (page.depth > 5 || !visited.add(page.url)) continue
+            val document = if (page.depth == 0 && initialDocument != null) initialDocument
+                else runCatching { fetchDocument(page.url, page.referer) }.getOrNull() ?: continue
+            val quality = page.quality ?: MovieLinkParser.fslPageQuality(document)
             for (target in MovieLinkParser.fslTargets(document)) {
-                if (target.direct) return target.url
-                if (depth < 3 && target.url !in visited) pending.add(Triple(target.url, url, depth + 1))
+                if (target.direct) return FslLink(target.url, quality)
+                if (page.depth < 5 && target.url !in visited) pending.add(FslPage(target.url, page.url, page.depth + 1, quality))
             }
         }
         return null
     }
 
-    private suspend fun emitFsl(url: String, quality: Int?, referer: String, callback: (ExtractorLink) -> Unit) {
-        callback(newExtractorLink(name, MovieLinkParser.fslName(quality), url, ExtractorLinkType.VIDEO) {
+    private suspend fun emitFsl(link: FslLink, referer: String, callback: (ExtractorLink) -> Unit) {
+        callback(newExtractorLink(name, MovieLinkParser.fslName(link.quality, link.best), link.url, ExtractorLinkType.VIDEO) {
             this.referer = referer
-            this.quality = MovieLinkParser.fslUiQuality(quality)
+            this.quality = MovieLinkParser.fslUiQuality(link.quality)
             this.headers = headers()
         })
     }
@@ -228,8 +239,10 @@ class ExampleProvider : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit,
     ): Boolean {
-        val requestedEpisode = data.substringAfter("#episode=", "").toIntOrNull()
-        val target = data.substringBefore("#episode=")
+        val fragment = data.substringAfter('#', "")
+        val requestedEpisode = fragment.split('&').firstOrNull { it.startsWith("episode=") }?.substringAfter('=')?.toIntOrNull()
+        val combined = fragment.split('&').contains("combined=1")
+        val target = data.substringBefore('#')
         val base = catalog()
         val detailUrl = MovieLinkParser.absolute(base, target) ?: return false
         val isPlayer = target.contains("/p/")
@@ -241,37 +254,58 @@ class ExampleProvider : MainAPI() {
         if (isFile) {
             val document = runCatching { fetchDocument(detailUrl, "$referer/") }.getOrNull() ?: return false
             val direct = resolveFsl(detailUrl, "$referer/", document) ?: return false
-            emitFsl(direct, MovieLinkParser.quality(document.title()), referer, callback)
+            emitFsl(direct, referer, callback)
             return true
         }
 
-        val downloads = detail?.let { MovieLinkParser.downloadsFor(it, requestedEpisode) }.orEmpty()
+        val downloads = detail?.let { MovieLinkParser.downloadsFor(it, if (combined) null else requestedEpisode) }.orEmpty()
         val emitted = mutableSetOf<String>()
-        for (quality in MovieLinkParser.fslQualityOrder) {
+        val fslLinks = mutableListOf<FslLink>()
+        for (quality in MovieLinkParser.fslQualityOrder + MovieLinkParser.bestQuality) {
             for (download in downloads.filter { it.quality == quality }) {
                 val direct = resolveFsl(download.url, detailUrl) ?: continue
-                if (emitted.add(direct)) {
-                    emitFsl(direct, quality, referer, callback)
-                    found = true
-                }
-                break
+                val best = quality == MovieLinkParser.bestQuality
+                val link = FslLink(direct.url, if (best) direct.quality else quality, best)
+                if (fslLinks.none { it.url == link.url }) fslLinks.add(link)
+                if (!best) break
+            }
+        }
+        fslLinks.sortedWith(compareBy<FslLink> { MovieLinkParser.fslPriority(it.quality) }.thenBy { if (it.best) 1 else 0 }).forEach { link ->
+            if (emitted.add(link.url)) {
+                emitFsl(link, referer, callback)
+                found = true
             }
         }
 
         val playerUrl = if (isPlayer) detailUrl else detail?.let(MovieLinkParser::playerUrl)
         val player = playerUrl?.let { runCatching { fetchPlayer(it, detailUrl) }.getOrNull() } ?: return found
-        val selected = if (requestedEpisode != null) player.episodes.firstOrNull { it.number == requestedEpisode } else player.episodes.firstOrNull { it.number == player.startEpisode } ?: player.episodes.firstOrNull()
-        val useRoot = requestedEpisode == null || requestedEpisode == player.startEpisode || player.episodes.isEmpty() && requestedEpisode == 1
+        val selected = when {
+            combined -> player.episodes.firstOrNull { it.number == 0 } ?: player.episodes.firstOrNull { it.number == player.startEpisode }
+            requestedEpisode != null -> player.episodes.firstOrNull { it.number == requestedEpisode }
+            else -> player.episodes.firstOrNull { it.number == player.startEpisode } ?: player.episodes.firstOrNull()
+        }
+        val useRoot = combined || requestedEpisode == null || requestedEpisode == player.startEpisode || player.episodes.isEmpty() && requestedEpisode == 1
         val master = (selected?.master ?: player.master.takeIf { useRoot })?.let { MovieLinkParser.absolute(playerUrl, it) }
         val mp4 = (selected?.mp4 ?: player.mp4.takeIf { useRoot })?.let { MovieLinkParser.absolute(playerUrl, it) }
         val playerReferer = MovieLinkParser.origin(playerUrl) ?: base
 
         if (!mp4.isNullOrBlank()) {
-            callback(newExtractorLink(name, "$name MP4", mp4, ExtractorLinkType.VIDEO) {
-                this.referer = playerReferer
-                this.quality = Qualities.Unknown.value
-            })
-            found = true
+            if (MovieLinkParser.isFslMedia(mp4)) {
+                if (emitted.add(mp4)) {
+                    callback(newExtractorLink(name, "FSL Player", mp4, ExtractorLinkType.VIDEO) {
+                        this.referer = playerReferer
+                        this.quality = Qualities.Unknown.value
+                        this.headers = headers()
+                    })
+                    found = true
+                }
+            } else {
+                callback(newExtractorLink(name, "$name MP4", mp4, ExtractorLinkType.VIDEO) {
+                    this.referer = playerReferer
+                    this.quality = Qualities.Unknown.value
+                })
+                found = true
+            }
         }
         if (!master.isNullOrBlank()) {
             callback(newExtractorLink(name, "$name HLS", master, ExtractorLinkType.M3U8) {
